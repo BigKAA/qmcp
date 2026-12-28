@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-28
+
+### Changed
+- Dependency: swapped `tree-sitter-languages` for the maintained `tree-sitter-language-pack` (stable-ABI wheels, installs on Python 3.13+ where `tree-sitter-languages` 1.10.2 had no wheel - it froze at cp312). Core `tree-sitter` floor raised to `>=0.25`. No parsing behavior change - the code imports only the core `tree_sitter` package; the pack supplies language bindings for future AST work and lets `uv tool install` resolve on default Python 3.13
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

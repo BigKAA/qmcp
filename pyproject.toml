@@ -1,6 +1,6 @@
 [project]
 name = "qmcp-qdrant"
-version = "0.4.0"
+version = "0.4.1"
 description = "Qdrant MCP Server for OpenCode - semantic search for code and documentation"
 authors = [{name = "Artur", email = "artur@example.com"}]
 license = {text = "Apache-2.0"}
@@ -20,8 +20,8 @@ classifiers = [
 dependencies = [
     "mcp[cli]>=2.3.0",
     "qdrant-client[fastembed]>=1.14.0",
-    "tree-sitter>=0.21.0",
-    "tree-sitter-languages>=1.10.0",
+    "tree-sitter>=0.25.0",
+    "tree-sitter-language-pack>=2.3.0",
     "watchdog>=4.0.0",
     "pydantic>=2.12.0",
     "pydantic-settings>=2.0.0",

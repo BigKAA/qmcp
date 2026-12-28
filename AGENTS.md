@@ -374,7 +374,8 @@ Key dependencies in `pyproject.toml`:
 
 - `mcp[cli]` - MCP server framework
 - `qdrant-client[fastembed]` - Qdrant client + embeddings
-- `tree-sitter` - Code parsing
+- `tree-sitter` - Code parsing (core parser API)
+- `tree-sitter-language-pack` - Grammar bindings for the tree-sitter parsers (maintained fork of `tree-sitter-languages`, installs on Python 3.13+)
 - `watchdog` - File system watching
 - `pytest` - Testing
 - `ruff` - Linting/formatting
