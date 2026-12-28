@@ -18,6 +18,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .filetypes import DEFAULT_INDEX_PATTERNS
+
 
 class SearchRequest(BaseModel):
     """Request model for search operation."""
@@ -38,7 +40,7 @@ class IndexRequest(BaseModel):
     path: str = Field(..., description="Directory path to index")
     collection: Literal["code", "docs"] = Field(default="code", description="Target collection")
     patterns: list[str] = Field(
-        default=["*.py", "*.go", "*.js", "*.ts", "*.java", "*.cs", "*.md"],
+        default=list(DEFAULT_INDEX_PATTERNS),
         description=(
             "File patterns to include; gitignore-style: '*.py' matches by extension at "
             "any depth, an exact name without '/' or '*' (e.g. 'AGENTS.md') matches at "

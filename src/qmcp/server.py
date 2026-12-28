@@ -29,6 +29,7 @@ from .cleanup import CleanupManager
 from .client import QdrantClientWrapper, QdrantConnectionError
 from .config import get_settings
 from .diagnostics import DiagnosticsManager
+from .filetypes import DEFAULT_INDEX_PATTERNS
 from .indexer import Indexer
 from .locking import resolve_lock_dir
 from .logging_config import get_logger, init_logging
@@ -152,6 +153,8 @@ async def _handle_watch_change(path: str, event_type: str) -> None:
     """
     indexer = get_indexer()
     extension = Path(path).suffix
+    # Markdown stays the only "docs" content; plain-text configs and
+    # scripts (PlainTextParser formats) are searchable code.
     collection = "docs" if extension == ".md" else "code"
 
     logger.info("Processing watch event '%s' for %s", event_type, path)
@@ -538,7 +541,7 @@ async def qdrant_index_directory(
         description="Collection name to index into (use unique name per project for data isolation)",
     ),
     patterns: list[str] = Field(
-        default=["*.py", "*.go", "*.js", "*.ts", "*.java", "*.cs", "*.md"],
+        default=list(DEFAULT_INDEX_PATTERNS),
         description=(
             "File patterns to include; gitignore-style: '*.py' matches by extension at "
             "any depth, an exact name without '/' or '*' (e.g. 'AGENTS.md') matches at "

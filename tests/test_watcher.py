@@ -140,6 +140,40 @@ class TestAsyncWatcher:
         assert watcher._should_ignore("/path/file.md") is False
 
     @pytest.mark.asyncio
+    async def test_should_accept_plain_text_extensions(self, mock_callback):
+        """Config, script and template formats pass the dispatch filter."""
+        watcher = AsyncWatcher(paths=["/path"], callback=mock_callback)
+
+        assert watcher._should_ignore("/path/deploy.sh") is False
+        assert watcher._should_ignore("/path/app.conf") is False
+        assert watcher._should_ignore("/path/unit.service") is False
+        assert watcher._should_ignore("/path/ci.yaml") is False
+        assert watcher._should_ignore("/path/data.json") is False
+        assert watcher._should_ignore("/path/style.css") is False
+        assert watcher._should_ignore("/path/query.sql") is False
+        assert watcher._should_ignore("/path/rules.nft") is False
+
+    @pytest.mark.asyncio
+    async def test_should_accept_plain_text_names(self, mock_callback):
+        """Name-matched plain-text files (no suffix) pass the filter."""
+        watcher = AsyncWatcher(paths=["/path"], callback=mock_callback)
+
+        assert watcher._should_ignore("/path/Makefile") is False
+        assert watcher._should_ignore("/path/Dockerfile.dev") is False
+        assert watcher._should_ignore("/path/app.env.example") is False
+
+    @pytest.mark.asyncio
+    async def test_should_ignore_secret_files(self, mock_callback):
+        """Key material is never watched, no matter the extension."""
+        watcher = AsyncWatcher(paths=["/path"], callback=mock_callback)
+
+        assert watcher._should_ignore("/path/server.pem") is True
+        assert watcher._should_ignore("/path/server.key") is True
+        assert watcher._should_ignore("/path/id_rsa") is True
+        assert watcher._should_ignore("/path/id_ed25519.pub") is True
+        assert watcher._should_ignore("/path/SITE.P12") is True
+
+    @pytest.mark.asyncio
     async def test_async_watcher_start_stop(self, temp_dir, mock_callback):
         """Test async watcher can start and stop."""
         test_file = temp_dir / "test.py"

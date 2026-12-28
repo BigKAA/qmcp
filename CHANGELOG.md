@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- Plain-text parser (`PlainTextParser`, issue #5): configs, shell scripts and templates are now indexed - shell (`.sh`, `.bash`, `.zsh`), INI/TOML/systemd (`.conf`, `.cfg`, `.ini`, `.toml`, `.service`), YAML (`.yaml`, `.yml`), JSON, HTML/Jinja (`.html`, `.jinja`, `.j2`), CSS (`.css`, `.scss`), SQL, nftables (`.nft`), plus name-matched `Makefile*`, `Dockerfile*` and `*.env.example`. Files up to 80 lines are one `document` chunk; larger files are chunked by structure - shell functions (`function_def`), `[section]` headers, YAML documents / top-level keys, JSON top-level keys, CSS rule blocks - and a comment block directly above a chunk becomes its docstring. Non-UTF-8 files, files over 1 MB and minified bundles are skipped so collected artifacts never reach the index
+- Default index patterns now include every plain-text format: the first reindex after upgrading adds configs and scripts to existing collections, so collections grow (more embeddings); name-level `Makefile*`/`Dockerfile*`/`*.env.example` patterns match at any depth
+- Security: files whose name looks like key material or credentials (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`) are never indexed or watched, no matter what the include patterns say
+
+### Changed
+- The supported-extension list now lives in one place (`src/qmcp/filetypes.py`); `Indexer.DEFAULT_PATTERNS`, the API defaults (`IndexRequest.patterns`, the `qdrant_index_directory` tool), `WATCHED_FILE_EXTENSIONS`, cleanup and diagnostics derive from it instead of carrying divergent copies (diagnostics previously listed `.rs`/`.cpp`/`.c` with no parser behind them)
+- Watcher dispatch and baseline traversal now accept name-matched plain-text files (`Makefile`, `Dockerfile`, `*.env.example` have no suffix, so the suffix-only filter never dispatched them) and skip secret files
+- Cleanup's filesystem scan is a single `os.walk` filtered by the shared registry instead of one `rglob` per extension; diagnostics `_find_source_files` is a single walk over the default patterns with hidden-file and secret-name guards (previously it also listed unparseable `.rs`/`.cpp`/`.c` files as missing)
+
 ## [0.3.7] - 2026-12-28
 
 ### Fixed

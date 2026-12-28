@@ -22,6 +22,7 @@ from tree_sitter import Parser
 
 from .base import BaseParser, ParsedChunk
 from .python import PythonParser
+from .text import PlainTextParser
 
 # Language configurations
 LANGUAGE_CONFIGS = {
@@ -153,8 +154,21 @@ class MultiLanguageParser(BaseParser):
         return self.parse_content_by_lang(content, str(file_path), config["language"])
 
     def parse_content(self, content: str, file_path: str | None = None) -> list[ParsedChunk]:
-        """Not implemented - use parse_content_by_lang."""
-        raise NotImplementedError("Use parse_content_by_lang")
+        """Parse content, dispatching by the file path's extension.
+
+        Args:
+            content: Raw source text
+            file_path: Path of the source file; its suffix picks the
+                language config
+
+        Returns:
+            One file-level chunk, or an empty list for unknown suffixes
+        """
+        resolved_path = file_path or ""
+        config = LANGUAGE_CONFIGS.get(Path(resolved_path).suffix.lower())
+        if not config:
+            return []
+        return self.parse_content_by_lang(content, resolved_path, config["language"])
 
     def parse_content_by_lang(
         self,
@@ -624,11 +638,14 @@ class MarkdownParser(BaseParser):
         return chunks
 
 
-# Registry of all parsers
+# Registry of all parsers. PlainTextParser comes last: it is the
+# catch-all for configs, shell scripts and templates, and its shebang
+# check must only run for files no grammar-based parser claims.
 PARSERS: list[type[BaseParser]] = [
     PythonParser,
     MultiLanguageParser,
     MarkdownParser,
+    PlainTextParser,
 ]
 
 

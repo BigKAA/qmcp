@@ -133,6 +133,44 @@ class TestSingleFileIndexing:
         mock_client.create_collection.assert_not_called()
         mock_client.upsert.assert_not_called()
 
+    def test_index_file_minified_bundle_skipped(self, mock_client, tmp_path):
+        """A minified bundle is skipped before parsing - for every parser.
+
+        The tree-sitter parser would otherwise turn a bundled .js into one
+        5 KB garbage chunk; the shared gate protects all formats.
+        """
+        bundle = tmp_path / "bundle.js"
+        bundle.write_text("var a=1;" * 4000 + "\n" * 6)
+
+        indexer = Indexer(mock_client)
+        result = indexer._index_file(bundle, "code")
+
+        assert result == {"status": "skipped", "points": 0}
+        mock_client.upsert.assert_not_called()
+
+    def test_index_file_oversized_skipped(self, mock_client, tmp_path):
+        """Files above max_file_bytes are skipped before parsing."""
+        big = tmp_path / "big.conf"
+        big.write_text("[main]\n" + "option = value\n" * 2000)
+
+        indexer = Indexer(mock_client)
+        indexer.max_file_bytes = 1024
+        result = indexer._index_file(big, "code")
+
+        assert result == {"status": "skipped", "points": 0}
+        mock_client.upsert.assert_not_called()
+
+    def test_index_file_non_utf8_skipped(self, mock_client, tmp_path):
+        """Binary files are skipped, not crashed on."""
+        binary = tmp_path / "blob.sh"
+        binary.write_bytes(b"\xff\xfe\x00\x01binary")
+
+        indexer = Indexer(mock_client)
+        result = indexer._index_file(binary, "code")
+
+        assert result == {"status": "skipped", "points": 0}
+        mock_client.upsert.assert_not_called()
+
     def test_delete_file_removes_points(self, mock_client, tmp_path):
         """delete_file removes all of a deleted file's points by path filter."""
         gone = tmp_path / "gone.md"
@@ -494,3 +532,44 @@ class TestGitignore:
         assert rels == sorted(rels)
         assert len(rels) == len(set(rels))
         assert rels == ["a.py", "sub/m.py", "z.py"]
+
+    def test_find_files_plain_text_formats(self, mock_client, tmp_path):
+        """The default patterns reach configs, scripts, templates and names."""
+        (tmp_path / "deploy.sh").write_text("#!/bin/sh\n")
+        (tmp_path / "etc").mkdir()
+        (tmp_path / "etc" / "app.conf").write_text("[main]\n")
+        (tmp_path / "unit.service").write_text("[Unit]\n")
+        (tmp_path / "ci.yaml").write_text("jobs: []\n")
+        (tmp_path / "Makefile").write_text("all:\n\techo hi\n")
+        (tmp_path / "Dockerfile.dev").write_text("FROM python:3.12\n")
+        (tmp_path / "app.env.example").write_text("PORT=8080\n")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, Indexer.DEFAULT_PATTERNS)
+        names = {f.name for f in files}
+
+        assert {
+            "deploy.sh",
+            "app.conf",
+            "unit.service",
+            "ci.yaml",
+            "Makefile",
+            "Dockerfile.dev",
+            "app.env.example",
+        } <= names
+
+    def test_find_files_secret_names_never_indexed(self, mock_client, tmp_path):
+        """Key material is excluded by name even when the pattern matches."""
+        (tmp_path / "server.pem").write_text("cert")
+        (tmp_path / "SERVER.KEY").write_text("key")
+        (tmp_path / "id_rsa").write_text("private")
+        (tmp_path / "id_ed25519.pub").write_text("public")
+        (tmp_path / "tls").mkdir()
+        (tmp_path / "tls" / "site.p12").write_text("bundle")
+        (tmp_path / "main.py").write_text("# main")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*"])
+        names = {f.name for f in files}
+
+        assert names == {"main.py"}

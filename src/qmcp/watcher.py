@@ -27,6 +27,7 @@ from watchdog.events import (
 )
 from watchdog.observers import Observer
 
+from .filetypes import WATCHED_EXTENSIONS, is_secret_file, matches_text_name
 from .locking import LeaderLock
 from .logging_config import get_logger
 
@@ -49,10 +50,13 @@ IGNORED_DIR_NAMES = frozenset(
     }
 )
 
-# File extensions the watcher reacts to. The platform observer delivers
-# events for every file type, so this is the dispatch-time filter; during
-# baseline/reconcile traversal it additionally decides what gets stat'ed.
-WATCHED_FILE_EXTENSIONS = frozenset({".py", ".go", ".js", ".ts", ".java", ".cs", ".md"})
+# File extensions the watcher reacts to, plus name-matched plain-text
+# files (Makefile, Dockerfile, *.env.example) that have no suffix of
+# their own. The platform observer delivers events for every file type,
+# so this is the dispatch-time filter; during baseline/reconcile
+# traversal it additionally decides what gets stat'ed. Both lists come
+# from filetypes.py so discovery and watching can never disagree.
+WATCHED_FILE_EXTENSIONS = WATCHED_EXTENSIONS
 
 
 class AsyncWatcher:
@@ -378,21 +382,26 @@ class AsyncWatcher:
     def _should_ignore(self, path: str) -> bool:
         """Check whether a path can never trigger an index change.
 
-        Final guard before callbacks: hidden files, ignored directories
-        (substring match, as before) and files with extensions outside
-        ``WATCHED_FILE_EXTENSIONS`` are all dropped - the platform observer
-        delivers events for every file type.
+        Final guard before callbacks: hidden files, key material by name,
+        ignored directories (substring match, as before) and files outside
+        the watched suffixes / plain-text name patterns are all dropped -
+        the platform observer delivers events for every file type.
         """
         path_obj = Path(path)
 
         if path_obj.name.startswith("."):
             return True
 
+        if is_secret_file(path_obj.name):
+            return True
+
         for pattern in IGNORED_DIR_NAMES:
             if pattern in path:
                 return True
 
-        return path_obj.suffix not in WATCHED_FILE_EXTENSIONS
+        return path_obj.suffix not in WATCHED_FILE_EXTENSIONS and not matches_text_name(
+            path_obj.name
+        )
 
     # ------------------------------------------------------------------
     # Baseline snapshot traversal (worker-thread only)
@@ -465,10 +474,14 @@ class AsyncWatcher:
     def _is_watchable_file(file_path: Path) -> bool:
         """Check whether a single file can trigger watch events.
 
-        Hidden files (``.env``, ``.DS_Store``, ...) and files with
-        extensions outside ``WATCHED_FILE_EXTENSIONS`` are skipped.
+        Hidden files (``.env``, ``.DS_Store``, ...), key material by name
+        and files outside the watched suffixes / plain-text name patterns
+        are skipped.
         """
-        return not file_path.name.startswith(".") and file_path.suffix in WATCHED_FILE_EXTENSIONS
+        name = file_path.name
+        if name.startswith(".") or is_secret_file(name):
+            return False
+        return file_path.suffix in WATCHED_FILE_EXTENSIONS or matches_text_name(name)
 
     # ------------------------------------------------------------------
     # Status

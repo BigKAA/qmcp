@@ -17,4 +17,4 @@
 Semantic search server for code and documentation using Qdrant vector database.
 """
 
-__version__ = "0.3.7"
+__version__ = "0.4.0"

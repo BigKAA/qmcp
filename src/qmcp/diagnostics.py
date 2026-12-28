@@ -15,13 +15,37 @@
 """Diagnostics module for Qdrant collection analysis."""
 
 import hashlib
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
 from .client import QdrantClientWrapper
+from .filetypes import (
+    DEFAULT_INDEX_PATTERNS,
+    TEXT_EXTENSION_LANGUAGES,
+    is_secret_file,
+)
 from .logging_config import get_logger
+
+# Extensions parsed by the grammar-based parsers, for the file-type map.
+# Plain-text formats come from the filetypes registry.
+CODE_EXTENSION_TYPES: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".js": "javascript",
+    ".ts": "typescript",
+    ".java": "java",
+    ".cs": "csharp",
+    ".md": "markdown",
+    ".rs": "rust",
+    ".cpp": "cpp",
+    ".c": "c",
+    ".h": "header",
+    ".hpp": "header",
+}
 
 
 @dataclass
@@ -422,42 +446,36 @@ class DiagnosticsManager:
         }
 
     def _get_file_type(self, file_path: str) -> str:
-        """Get file type from extension."""
+        """Get file type from extension.
+
+        Plain-text formats use their language labels from the filetypes
+        registry; grammar-based languages keep their own map.
+        """
         ext = Path(file_path).suffix.lower()
-        type_map = {
-            ".py": "python",
-            ".go": "go",
-            ".js": "javascript",
-            ".ts": "typescript",
-            ".java": "java",
-            ".cs": "csharp",
-            ".md": "markdown",
-            ".rs": "rust",
-            ".cpp": "cpp",
-            ".c": "c",
-            ".h": "header",
-            ".hpp": "header",
-        }
-        return type_map.get(ext, "other")
+        return CODE_EXTENSION_TYPES.get(ext) or TEXT_EXTENSION_LANGUAGES.get(ext, "other")
 
     def _find_source_files(self, repo: Path) -> list[Path]:
-        """Find all source files in repository."""
-        patterns = [
-            "*.py",
-            "*.go",
-            "*.js",
-            "*.ts",
-            "*.java",
-            "*.cs",
-            "*.md",
-            "*.rs",
-            "*.cpp",
-            "*.c",
-        ]
-        files = []
-        for pattern in patterns:
-            files.extend(repo.rglob(pattern))
-        return [f for f in files if f.is_file()]
+        """Find all source files in repository.
+
+        One ``os.walk`` keeps every file whose name matches one of the
+        default index patterns; hidden files and key material by name are
+        skipped, mirroring the indexer's discovery guards. Unlike the
+        indexer, ``.gitignore`` rules are not applied - the diff is meant
+        to also surface files that git ignores but the index still holds.
+        """
+        files: list[Path] = []
+
+        def _on_walk_error(error: OSError) -> None:
+            self.logger.debug(f"Error while scanning {error.filename}: {error}")
+
+        for dirpath, dirnames, filenames in os.walk(repo, onerror=_on_walk_error):
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            for filename in filenames:
+                if filename.startswith(".") or is_secret_file(filename):
+                    continue
+                if any(fnmatch(filename, pattern) for pattern in DEFAULT_INDEX_PATTERNS):
+                    files.append(Path(dirpath) / filename)
+        return files
 
     def _compute_hash(self, file_path: Path) -> str:
         """Compute SHA256 hash of file content."""

@@ -1,6 +1,6 @@
 # qmcp - QDrant MCP Server for OpenCode
 
-[![Version](https://img.shields.io/badge/version-0.3.7-blue.svg)](https://github.com/BigKAA/qmcp)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](https://github.com/BigKAA/qmcp)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
 [![MCP](https://img.shields.io/badge/MCP-Server-blue.svg)](https://modelcontextprotocol.io/)
@@ -13,6 +13,7 @@
 
 - **Semantic Search**: Find code and documentation using natural language queries
 - **Multi-language Support**: Python, Go, JavaScript, TypeScript, Java, C#, Markdown
+- **Configs, Scripts & Templates**: Plain-text formats are indexed too - shell scripts, INI/TOML/systemd configs, YAML, JSON, HTML/Jinja templates, CSS, SQL, nftables rulesets, `Makefile`/`Dockerfile` - chunked by their structure (functions, sections, top-level keys, CSS rules)
 - **Markdown Section Chunking**: Markdown files are split into per-section chunks (`##`/`###` headers) with precise line ranges - search points at the exact section instead of the whole file, and file tails beyond 10 KB are indexed too
 - **Compact Search Responses**: Search returns pointer fields only (`file_path`, `line_start`, `line_end`, `type`, `name`) - enough for a targeted read, without bloating the context
 - **Live Updates**: File watcher for automatic reindexing
@@ -334,23 +335,36 @@ systemctl --user enable --now qmcp
 
 #### Indexing patterns
 
-`qdrant_index_directory` accepts a `patterns` list (default: `*.py`, `*.go`,
-`*.js`, `*.ts`, `*.java`, `*.cs`, `*.md`). Patterns are matched gitignore-style
-against the root-relative POSIX path:
+`qdrant_index_directory` accepts a `patterns` list. The default covers the
+parsed languages (`*.py`, `*.go`, `*.js`, `*.ts`, `*.java`, `*.cs`, `*.md`)
+plus the plain-text formats (`*.sh`, `*.bash`, `*.zsh`, `*.conf`, `*.cfg`,
+`*.ini`, `*.toml`, `*.service`, `*.yaml`, `*.yml`, `*.json`, `*.html`,
+`*.jinja`, `*.j2`, `*.css`, `*.scss`, `*.sql`, `*.nft`) and the name-matched
+files (`Makefile*`, `Dockerfile*`, `*.env.example`). Patterns are matched
+gitignore-style against the root-relative POSIX path:
 
 | Pattern | Matches |
 |---------|---------|
 | `*.py` | Files with this extension at any depth |
 | `AGENTS.md` | Exact file name at any depth |
+| `Makefile*` | Name pattern at any depth (`Makefile`, `Dockerfile.dev`, ...) |
 | `*` | Every file |
 | `etc/*.conf`, `src/**/*.py` | Path relative to the indexed root |
 
 Empty patterns are ignored. Regardless of patterns, the indexer never enters
 `node_modules/`, `venv/`, `.venv/`, `vendor/`, `build/`, `dist/`,
 `__pycache__/`, cache and IDE directories, or any hidden directory, and never
-returns hidden files (`.env` and friends). Files ignored by `.gitignore` are
-excluded too - root, nested and ancestor `.gitignore` files all apply, `!`
-negation works, and a directory excluded by `.gitignore` is skipped entirely.
+returns hidden files (`.env` and friends). Key material and credentials are
+also excluded by name (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, ...) even
+when a pattern would match them. Files ignored by `.gitignore` are excluded
+too - root, nested and ancestor `.gitignore` files all apply, `!` negation
+works, and a directory excluded by `.gitignore` is skipped entirely.
+
+Plain-text formats are parsed by the plain-text parser: short files (up to 80
+lines) stay whole, larger ones are chunked by structure - shell functions,
+`[section]` headers, YAML documents / top-level keys, CSS rule blocks, JSON
+top-level keys - and a comment block directly above a chunk becomes its
+docstring. Non-UTF-8 files, files over 1 MB and minified bundles are skipped.
 
 > 💡 **Tip**: Use `qdrant_search` with filters for precise results:
 > - `chunk_type` — filter by code type (function_def, class_def, `section`, document)

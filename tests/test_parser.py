@@ -14,9 +14,10 @@
 
 """Tests for parsers."""
 
+import json
 from pathlib import Path
 
-from qmcp.parser import MarkdownParser, PythonParser, find_parser
+from qmcp.parser import MarkdownParser, PlainTextParser, PythonParser, find_parser
 
 
 class TestPythonParser:
@@ -257,6 +258,281 @@ class TestMarkdownParser:
         assert parser.parse_content("\n\n", "doc.md") == []
 
 
+class TestPlainTextParser:
+    """Tests for the plain-text parser (configs, shell, templates)."""
+
+    @staticmethod
+    def _structural() -> PlainTextParser:
+        """Parser instance with the whole-file shortcut disabled.
+
+        The samples below are tiny; structural chunking normally kicks in
+        only past ``max_document_lines``.
+        """
+        parser = PlainTextParser()
+        parser.max_document_lines = 0
+        return parser
+
+    @staticmethod
+    def _assert_tiling(chunks, content: str) -> None:
+        """Assert that chunks tile the content exactly (no gaps/overlaps)."""
+        lines = content.split("\n")
+        ranges = sorted((c.line_start, c.line_end) for c in chunks)
+        assert ranges[0][0] == 1
+        assert ranges[-1][1] == len(lines)
+        for (_, prev_end), (next_start, _) in zip(ranges, ranges[1:]):
+            assert next_start == prev_end + 1
+
+    def test_can_parse_formats(self):
+        """All registry extensions and name patterns are accepted."""
+        parser = PlainTextParser()
+        for name in [
+            "run.sh",
+            "run.bash",
+            "run.zsh",
+            "app.conf",
+            "settings.cfg",
+            "app.ini",
+            "pyproject.toml",
+            "unit.service",
+            "ci.yaml",
+            "ci.yml",
+            "data.json",
+            "page.html",
+            "tpl.jinja",
+            "tpl.j2",
+            "style.css",
+            "style.scss",
+            "query.sql",
+            "rules.nft",
+            "app.env.example",
+        ]:
+            assert parser.can_parse(Path(name)), name
+        assert parser.can_parse(Path("Makefile"))
+        assert parser.can_parse(Path("Dockerfile.dev"))
+        # Not plain-text formats
+        assert not parser.can_parse(Path("notes.txt"))
+        assert not parser.can_parse(Path("data.bin"))
+        assert not parser.can_parse(Path("image.png"))
+
+    def test_shebang_recognized_for_extensionless_file(self, tmp_path):
+        """Extensionless scripts are recognized by their shebang line."""
+        parser = PlainTextParser()
+
+        script = tmp_path / "deploy"
+        script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        assert parser.can_parse(script)
+
+        plain = tmp_path / "data"
+        plain.write_text("just text\n", encoding="utf-8")
+        assert not parser.can_parse(plain)
+
+    def test_small_file_single_document_chunk(self):
+        """A file within max_document_lines stays whole with its docstring."""
+        parser = PlainTextParser()
+        content = "#!/usr/bin/env bash\n# Sets up the environment.\nset -euo pipefail\nexport PATH=/opt/bin:$PATH\n"
+        chunks = parser.parse_content(content, "setup.sh")
+
+        assert len(chunks) == 1
+        chunk = chunks[0]
+        assert chunk.chunk_type == "document"
+        assert chunk.name == "setup"
+        assert chunk.docstring == "Sets up the environment."
+        assert chunk.language == "shell"
+        assert chunk.line_start == 1
+        assert chunk.line_end == len(content.split("\n"))
+
+    def test_shell_functions_produce_chunks(self):
+        """Shell functions become function_def chunks with comment docstrings."""
+        parser = self._structural()
+        content = (
+            "#!/bin/bash\n"
+            "set -euo pipefail\n"
+            "\n"
+            "# Build the image.\n"
+            "build() {\n"
+            "    docker build -t app .\n"
+            "}\n"
+            "\n"
+            "push_image() {\n"
+            "    docker push app\n"
+            "}\n"
+        )
+        chunks = parser.parse_content(content, "deploy.sh")
+
+        preamble = chunks[0]
+        assert preamble.chunk_type == "document"
+        assert preamble.name == "deploy"
+
+        build = next(c for c in chunks if c.name == "build")
+        assert build.chunk_type == "function_def"
+        assert build.docstring == "Build the image."
+        lines = content.split("\n")
+        assert lines[build.line_start - 1].startswith("# Build the image.")
+        assert "docker build" in build.content
+
+        push = next(c for c in chunks if c.name == "push_image")
+        assert push.chunk_type == "function_def"
+        # A blank line breaks the comment block: no docstring leaks from above
+        assert push.docstring == ""
+
+        assert all(c.language == "shell" for c in chunks)
+        self._assert_tiling(chunks, content)
+
+    def test_ini_sections(self):
+        """INI/TOML sections become section chunks named after [headers]."""
+        parser = self._structural()
+        content = "# main settings\n[main]\nport = 6333\n\n[logging]\nlevel = debug\n"
+        chunks = parser.parse_content(content, "app.conf")
+
+        main = next(c for c in chunks if c.name == "main")
+        assert main.chunk_type == "section"
+        assert main.docstring == "main settings"
+        assert main.language == "ini"
+
+        logging = next(c for c in chunks if c.name == "logging")
+        assert logging.chunk_type == "section"
+        assert "level = debug" in logging.content
+
+        self._assert_tiling(chunks, content)
+
+    def test_toml_language_label(self):
+        """TOML files carry the toml language label."""
+        parser = PlainTextParser()
+        chunks = parser.parse_content('[project]\nname = "x"\n', "pyproject.toml")
+        assert chunks[0].language == "toml"
+
+    def test_yaml_splits_by_documents(self):
+        """Multi-document YAML splits at --- separators."""
+        parser = self._structural()
+        content = "---\napiVersion: v1\nkind: Service\n---\nkind: Deployment\n"
+        chunks = parser.parse_content(content, "k8s.yaml")
+
+        assert [c.name for c in chunks] == ["apiVersion", "kind"]
+        assert all(c.chunk_type == "section" for c in chunks)
+        assert all(c.language == "yaml" for c in chunks)
+        self._assert_tiling(chunks, content)
+
+    def test_yaml_splits_by_top_level_keys(self):
+        """Single-document YAML splits at top-level keys only."""
+        parser = self._structural()
+        content = "# app services\nservices:\n  web:\n    image: app\n\nvolumes:\n  data: {}\n"
+        chunks = parser.parse_content(content, "compose.yaml")
+
+        services = next(c for c in chunks if c.name == "services")
+        assert services.docstring == "app services"
+        volumes = next(c for c in chunks if c.name == "volumes")
+        assert volumes.chunk_type == "section"
+        # Indented keys never split
+        assert "image: app" in services.content
+        assert not any(c.name == "web" for c in chunks)
+        self._assert_tiling(chunks, content)
+
+    def test_json_splits_by_top_level_keys_when_oversized(self):
+        """A large JSON object splits into per-key sections past the minimum."""
+        parser = self._structural()
+        parser.min_section_chars = 100
+        content = json.dumps({f"key{i}": "x" * 120 for i in range(6)}, indent=2)
+        chunks = parser.parse_content(content, "data.json")
+
+        assert len(chunks) >= 2
+        assert all(c.chunk_type == "section" for c in chunks)
+        assert chunks[0].language == "json"
+        self._assert_tiling(chunks, content)
+
+    def test_json_small_stays_whole(self):
+        """A small JSON file is one document chunk."""
+        parser = PlainTextParser()
+        content = json.dumps({"alpha": 1, "beta": [1, 2, 3]}, indent=2)
+        chunks = parser.parse_content(content, "data.json")
+
+        assert len(chunks) == 1
+        assert chunks[0].chunk_type == "document"
+        assert chunks[0].name == "data"
+        self._assert_tiling(chunks, content)
+
+    def test_css_rule_blocks(self):
+        """CSS rules become section chunks named after their selector."""
+        parser = self._structural()
+        content = (
+            ".card {\n"
+            "  padding: 1rem;\n"
+            "}\n"
+            "\n"
+            "// navigation links\n"
+            ".nav > .link {\n"
+            "  color: red;\n"
+            "}\n"
+        )
+        chunks = parser.parse_content(content, "style.css")
+
+        card = next(c for c in chunks if c.name == ".card")
+        assert card.chunk_type == "section"
+        assert card.language == "css"
+
+        link = next(c for c in chunks if c.name == ".nav > .link")
+        assert link.docstring == "navigation links"
+
+        self._assert_tiling(chunks, content)
+
+    def test_generic_formats_use_document_chunks(self):
+        """SQL and other structure-less formats chunk as documents."""
+        parser = self._structural()
+        content = "SELECT *\nFROM users\nWHERE active = 1;\n"
+        chunks = parser.parse_content(content, "report.sql")
+
+        assert len(chunks) == 1
+        assert chunks[0].chunk_type == "document"
+        assert chunks[0].name == "report"
+        assert chunks[0].language == "sql"
+
+    def test_oversized_generic_split_by_blank_lines(self):
+        """A long structure-less file splits at blank lines within the cap."""
+        parser = PlainTextParser()
+        parser.max_document_lines = 10_000  # force the structural path
+        paragraph = "rule { allow tcp from any to any }"
+        content = "\n\n".join(paragraph for _ in range(400))
+        chunks = parser.parse_content(content, "firewall.nft")
+
+        assert len(chunks) > 1
+        assert all(c.chunk_type == "document" for c in chunks)
+        assert all(c.name == "firewall" for c in chunks)
+        for chunk in chunks:
+            assert len(chunk.content) <= parser.max_chunk_chars + 200
+        self._assert_tiling(chunks, content)
+
+    def test_minified_file_skipped(self):
+        """Minified bundles produce no chunks."""
+        parser = PlainTextParser()
+
+        # One giant line (bundled JS)
+        assert parser.parse_content("var a=1;" * 3000 + "\n" * 9, "bundle.js") == []
+        # High average line length across enough lines for the average
+        assert parser.parse_content("\n".join(["x" * 600] * 6), "app.min.css") == []
+
+    def test_empty_content_returns_no_chunks(self):
+        """Empty or whitespace-only content produces no chunks."""
+        parser = PlainTextParser()
+        assert parser.parse_content("", "x.sh") == []
+        assert parser.parse_content("\n\n", "x.sh") == []
+
+    def test_parse_file_size_limit(self, tmp_path):
+        """Files above max_file_bytes produce no chunks."""
+        parser = PlainTextParser()
+        parser.max_file_bytes = 16
+        big = tmp_path / "big.conf"
+        big.write_text("[main]\n" + "option = value\n" * 50, encoding="utf-8")
+
+        assert parser.parse_file(big) == []
+
+    def test_parse_file_non_utf8_skipped(self, tmp_path):
+        """Binary (non-UTF-8) files produce no chunks."""
+        parser = PlainTextParser()
+        binary = tmp_path / "blob.conf"
+        binary.write_bytes(b"\xff\xfe\x00\x01binary")
+
+        assert parser.parse_file(binary) == []
+
+
 class TestParserRegistry:
     """Tests for parser registry."""
 
@@ -276,3 +552,10 @@ class TestParserRegistry:
         parser = find_parser(Path("doc.md"))
         assert parser is not None
         assert isinstance(parser, MarkdownParser)
+
+    def test_find_parser_for_plain_text(self):
+        """Configs, shell scripts and templates find the plain-text parser."""
+        for name in ["deploy.sh", "app.conf", "ci.yaml", "Makefile", "Dockerfile"]:
+            parser = find_parser(Path(name))
+            assert parser is not None, name
+            assert isinstance(parser, PlainTextParser), name

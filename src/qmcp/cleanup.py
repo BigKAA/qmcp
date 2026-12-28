@@ -15,11 +15,31 @@
 """Cleanup module for removing stale vectors from Qdrant."""
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
 from .client import QdrantClientWrapper
+from .filetypes import WATCHED_EXTENSIONS, is_secret_file, matches_text_name
 from .logging_config import get_logger
+
+# Directory names pruned during the walk. Exact-name mirror of the
+# substring list in ``_should_ignore``, so ignored trees are never
+# descended into; hidden directories (leading ".") are pruned separately.
+IGNORED_DIR_NAMES = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".pytest_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".idea",
+        ".vscode",
+    }
+)
 
 
 class CleanupManager:
@@ -105,20 +125,59 @@ class CleanupManager:
         }
 
     def _get_current_files(self, repo_path: str) -> set[str]:
-        """Get all code files from repository."""
+        """Get all indexable files from repository.
+
+        A single ``os.walk`` collects every file whose suffix or name
+        matches the shared filetypes registry - one traversal regardless
+        of how many formats are supported (the per-extension ``rglob``
+        loop this replaces walked the whole tree once per extension).
+
+        Args:
+            repo_path: Repository root path
+
+        Returns:
+            Paths of files that the indexer could have indexed
+        """
         path = Path(repo_path)
         if not path.exists():
             return set()
 
-        files = set()
-        extensions = [".py", ".go", ".js", ".ts", ".java", ".cs", ".md"]
+        files: set[str] = set()
 
-        for ext in extensions:
-            for file_path in path.rglob(f"*{ext}"):
-                if file_path.is_file() and not self._should_ignore(file_path):
+        def _on_walk_error(error: OSError) -> None:
+            self.logger.debug(f"Error while scanning {error.filename}: {error}")
+
+        for dirpath, dirnames, filenames in os.walk(path, onerror=_on_walk_error):
+            # Prune ignored/hidden directories in place so their trees are
+            # never descended into.
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name not in IGNORED_DIR_NAMES and not name.startswith(".")
+            ]
+            for filename in filenames:
+                file_path = Path(dirpath) / filename
+                if self._is_indexable_file(file_path):
                     files.add(str(file_path))
 
         return files
+
+    def _is_indexable_file(self, file_path: Path) -> bool:
+        """Check whether a file is indexable and not to be ignored.
+
+        Applies the same rules as the indexer's discovery: watched
+        suffixes or plain-text name patterns, no hidden files, no key
+        material by name, and the legacy substring ignore list.
+
+        Args:
+            file_path: Candidate file path
+
+        Returns:
+            True when the file belongs in the comparison set
+        """
+        if not self._should_ignore(file_path):
+            return file_path.suffix in WATCHED_EXTENSIONS or matches_text_name(file_path.name)
+        return False
 
     def _should_ignore(self, file_path: Path) -> bool:
         """Check if file should be ignored."""
@@ -143,6 +202,10 @@ class CleanupManager:
 
         # Ignore hidden files
         if file_path.name.startswith("."):
+            return True
+
+        # Ignore key material and credentials by name
+        if is_secret_file(file_path.name):
             return True
 
         return False

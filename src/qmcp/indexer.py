@@ -24,6 +24,12 @@ from typing import Any
 from pathspec import GitIgnoreSpec
 
 from .client import QdrantClientWrapper
+from .filetypes import (
+    DEFAULT_INDEX_PATTERNS,
+    MAX_INDEXABLE_FILE_BYTES,
+    is_minified_lines,
+    is_secret_file,
+)
 from .locking import resolve_lock_dir, try_singleflight
 from .logging_config import get_logger
 from .parser import find_parser
@@ -59,15 +65,13 @@ EXCLUDED_DIR_NAMES = frozenset(
 class Indexer:
     """Indexes code files into Qdrant vector database."""
 
-    DEFAULT_PATTERNS = [
-        "*.py",
-        "*.go",
-        "*.js",
-        "*.ts",
-        "*.java",
-        "*.cs",
-        "*.md",
-    ]
+    # Kept as a copy so callers mutating their instance attribute cannot
+    # change the shared default; the canonical list lives in filetypes.py.
+    DEFAULT_PATTERNS = list(DEFAULT_INDEX_PATTERNS)
+
+    # Files above this size are skipped before parsing (shared garbage
+    # gate, see filetypes.py).
+    max_file_bytes = MAX_INDEXABLE_FILE_BYTES
 
     def __init__(
         self,
@@ -243,7 +247,10 @@ class Indexer:
         - missing files, absent git and unreadable files are not errors.
 
         Hidden files (``.env``, ``.gitignore``, swap files, ...) are never
-        returned, so secrets cannot reach the index.
+        returned, and neither are files whose name looks like key material
+        or credentials (``server.pem``, ``id_rsa``, ... - see
+        ``filetypes.SECRET_FILE_PATTERNS``), so secrets cannot reach the
+        index even when an include pattern would match them.
 
         Args:
             path: Root directory to scan
@@ -352,6 +359,10 @@ class Indexer:
                 if name.startswith("."):
                     # Hidden files are never indexed (.env, swap files, ...).
                     continue
+                if is_secret_file(name):
+                    # Key material and credentials by name (id_rsa, *.pem,
+                    # ...) are never indexed, pattern or not.
+                    continue
                 rel = "/".join((*rel_parts, name))
                 if include_spec.check_file(rel).include is not True:
                     continue
@@ -406,8 +417,22 @@ class Indexer:
         if not parser:
             return {"status": "skipped", "points": 0}
 
+        # Garbage gates shared by every parser (issue #5): oversized files
+        # and minified bundles are useless as embeddings and pollute search
+        # results. Reading here (not inside the parser) applies the gates
+        # uniformly - .js bundles would otherwise still be indexed by the
+        # tree-sitter parser.
+        try:
+            if file_path.stat().st_size > self.max_file_bytes:
+                return {"status": "skipped", "points": 0}
+            content = file_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            return {"status": "skipped", "points": 0}
+        if is_minified_lines(content.split("\n")):
+            return {"status": "skipped", "points": 0}
+
         # Parse file
-        chunks = parser.parse_file(file_path)
+        chunks = parser.parse_content(content, str(file_path))
         if not chunks:
             return {"status": "skipped", "points": 0}
 

@@ -84,20 +84,22 @@ Responsible for parsing and indexing code files:
 │   BaseParser   │  (abstract interface)
 └────────┬────────┘
          │
-    ┌────┴────┬──────────────┐
-    ▼         ▼              ▼
-┌───────┐ ┌───────┐      ┌─────────┐
-│Python │ │ Multi │      │Markdown│
-│Parser │ │Parser │      │ Parser │
-│ (AST) │ │(tree- │      │        │
-│       │ │sitter)│      │        │
-└───────┘ └───────┘      └─────────┘
+   ┌─────┴─────┬───────────┬──────────────┐
+   ▼           ▼           ▼              ▼
+┌───────┐ ┌───────┐ ┌─────────┐ ┌───────────┐
+│Python │ │ Multi │ │Markdown │ │ PlainText │
+│Parser │ │Parser │ │ Parser  │ │  Parser   │
+│ (AST) │ │(tree- │ │         │ │(configs,  │
+│       │ │sitter)│ │         │ │ shell,    │
+│       │ │       │ │         │ │ templates)│
+└───────┘ └───────┘ └─────────┘ └───────────┘
 ```
 
 **Supported Languages**:
 - Python: AST-based parsing
 - Go, JavaScript, TypeScript, Java, C#: tree-sitter
 - Markdown: Section extraction
+- Plain text: Structure-aware chunking for configs, shell scripts and templates (shell functions, INI/TOML/systemd sections, YAML documents and top-level keys, JSON top-level keys, CSS rules; other formats as documents)
 
 ### 5. Watcher (`watcher.py`)
 

@@ -17,6 +17,7 @@
 from .base import BaseParser, ParsedChunk
 from .multi import MarkdownParser, MultiLanguageParser, find_parser, get_parsers
 from .python import PythonParser
+from .text import PlainTextParser
 
 __all__ = [
     "BaseParser",
@@ -24,6 +25,7 @@ __all__ = [
     "PythonParser",
     "MultiLanguageParser",
     "MarkdownParser",
+    "PlainTextParser",
     "get_parsers",
     "find_parser",
 ]

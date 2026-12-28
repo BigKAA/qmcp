@@ -84,6 +84,32 @@ class TestCleanupManager:
         files = cleanup_manager._get_current_files("/nonexistent/path")
         assert files == set()
 
+    def test_get_current_files_plain_text_formats(self, cleanup_manager, temp_repo):
+        """Configs, scripts and name-matched files join the comparison set."""
+        (temp_repo / "deploy.sh").write_text("#!/bin/sh\n")
+        (temp_repo / "app.conf").write_text("[main]\n")
+        (temp_repo / "Makefile").write_text("all:\n")
+        (temp_repo / "Dockerfile.dev").write_text("FROM python:3.12\n")
+
+        files = cleanup_manager._get_current_files(str(temp_repo))
+        names = {Path(f).name for f in files}
+
+        assert {"deploy.sh", "app.conf", "Makefile", "Dockerfile.dev"} <= names
+
+    def test_should_ignore_secret_files(self, cleanup_manager):
+        """Key material by name is never indexable."""
+        assert cleanup_manager._should_ignore(Path("/path/server.pem"))
+        assert cleanup_manager._should_ignore(Path("/path/id_rsa"))
+        assert not cleanup_manager._should_ignore(Path("/path/deploy.sh"))
+
+    def test_is_indexable_file(self, cleanup_manager):
+        """Suffix/name rules decide; unknown types and secrets are out."""
+        assert cleanup_manager._is_indexable_file(Path("/r/deploy.sh"))
+        assert cleanup_manager._is_indexable_file(Path("/r/Makefile"))
+        assert cleanup_manager._is_indexable_file(Path("/r/ci.yaml"))
+        assert not cleanup_manager._is_indexable_file(Path("/r/notes.txt"))
+        assert not cleanup_manager._is_indexable_file(Path("/r/server.key"))
+
     def test_should_ignore_patterns(self, cleanup_manager):
         """Test _should_ignore correctly identifies ignored patterns."""
         # Should ignore
