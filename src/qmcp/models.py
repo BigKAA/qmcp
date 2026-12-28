@@ -39,7 +39,12 @@ class IndexRequest(BaseModel):
     collection: Literal["code", "docs"] = Field(default="code", description="Target collection")
     patterns: list[str] = Field(
         default=["*.py", "*.go", "*.js", "*.ts", "*.java", "*.cs", "*.md"],
-        description="File patterns to include",
+        description=(
+            "File patterns to include; gitignore-style: '*.py' matches by extension at "
+            "any depth, an exact name without '/' or '*' (e.g. 'AGENTS.md') matches at "
+            "any depth, '*' matches every file, and a pattern with '/' matches the path "
+            "relative to the indexed root (e.g. 'etc/*.conf', 'src/**/*.py')"
+        ),
     )
 
 

@@ -15,17 +15,45 @@
 """Code indexer for qmcp."""
 
 import hashlib
+import os
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-import pathspec
+from pathspec import GitIgnoreSpec
 
 from .client import QdrantClientWrapper
 from .locking import resolve_lock_dir, try_singleflight
 from .logging_config import get_logger
 from .parser import find_parser
+
+# Directory names that are never entered during file discovery, even when no
+# .gitignore says so. This implements the AGENTS.md contract that the indexer
+# automatically excludes dependencies (node_modules/, vendor/, .venv/, venv/),
+# build artifacts (build/, dist/), caches (__pycache__/, .pytest_cache/,
+# .mypy_cache/, .ruff_cache/) and IDE settings (.idea/, .vscode/). Hidden
+# directories (leading ".") are pruned separately during the walk, so .git and
+# friends are covered twice. The list lives in the indexer on purpose:
+# watcher.py and cleanup.py intentionally cover a smaller set, and widening
+# their lists would change their documented behavior.
+EXCLUDED_DIR_NAMES = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".idea",
+        ".vscode",
+        "node_modules",
+        ".venv",
+        "venv",
+        "vendor",
+        "build",
+        "dist",
+    }
+)
 
 
 class Indexer:
@@ -194,56 +222,182 @@ class Indexer:
     def _find_files(self, path: Path, patterns: list[str]) -> list[Path]:
         """Find all files matching patterns, respecting .gitignore.
 
-        Loads .gitignore files from the root directory and all subdirectories,
-        following git's behavior where parent .gitignore affects all children.
+        Discovery is a single top-down ``os.walk`` over the indexed root. The
+        walker prunes ``dirnames`` in place, so it never descends into
+        directories that are hard-excluded (see ``EXCLUDED_DIR_NAMES``),
+        hidden (leading ``.``) or ignored by any applicable ``.gitignore`` -
+        large ignored trees (``.venv``, ``node_modules``) are not even
+        stat'ed. The root itself is never pruned, even when its own name is
+        hidden.
+
+        ``.gitignore`` rules follow git semantics:
+
+        - rules are collected from every visited directory (nested files)
+          and from all directories above the root;
+        - each file's rules apply relative to its own directory;
+        - within one file the last matching rule wins, and a deeper
+          ``.gitignore`` overrides shallower files;
+        - ``!`` negation is honored, but a directory excluded by a rule is
+          pruned entirely, so files inside it cannot be re-included (as in
+          git);
+        - missing files, absent git and unreadable files are not errors.
+
+        Hidden files (``.env``, ``.gitignore``, swap files, ...) are never
+        returned, so secrets cannot reach the index.
+
+        Args:
+            path: Root directory to scan
+            patterns: Include patterns, matched gitignore-style against the
+                root-relative POSIX path: ``*.py`` matches by extension at
+                any depth, an exact name without ``/`` or ``*`` (e.g.
+                ``AGENTS.md``) matches at any depth, ``*`` matches every
+                file, and patterns containing ``/`` match the root-relative
+                path (``etc/*.conf``, ``src/**/*.py``). Empty patterns are
+                ignored.
+
+        Returns:
+            Sorted list of unique regular file paths (absolute, normalized).
         """
-        # Load all .gitignore files, starting from root and going deeper
-        gitignore_lines = []
+        root = Path(os.path.abspath(path))
 
-        # Collect .gitignore files from path up to root
-        current = path
-        while current != current.parent:
-            gitignore_path = current / ".gitignore"
-            if gitignore_path.exists():
-                try:
-                    with open(gitignore_path) as f:
-                        lines = f.readlines()
-                    # Add lines with directory prefix for nested gitignores
-                    rel_path = gitignore_path.parent.relative_to(path).as_posix()
-                    if rel_path != ".":
-                        # Prepend directory path to patterns in nested gitignores
-                        for line in lines:
-                            line = line.rstrip("\r\n")
-                            if line and not line.startswith("#"):
-                                gitignore_lines.append(f"{rel_path}/{line}")
-                    else:
-                        gitignore_lines.extend(line.rstrip("\r\n") for line in lines)
-                except OSError as e:
-                    self.logger.warning(f"Failed to read {gitignore_path}: {e}")
-            current = current.parent
+        # Include patterns reuse gitignore (gitwildmatch) semantics relative
+        # to the root, so extension, exact-name, "*" and path patterns all
+        # work as documented. A negation pattern ("!") excludes its matches.
+        include_patterns = [p for p in patterns if p and p.strip()]
+        if not include_patterns:
+            return []
+        # GitIgnoreSpec.from_lines picks the right pattern class per pathspec
+        # version when no factory is given (gitwildmatch in 0.12, gitignore in
+        # 1.x) - identical gitignore semantics on both.
+        include_spec = GitIgnoreSpec.from_lines(include_patterns)
 
-        # Build pathspec from collected patterns
-        if gitignore_lines:
-            spec = pathspec.PathSpec.from_lines("gitignore", gitignore_lines)
-            self.logger.debug(f"Loaded {len(gitignore_lines)} gitignore patterns")
-        else:
-            spec = None
+        # .gitignore rules per directory, keyed by absolute path string.
+        # Ancestors above the root are preloaded; every visited directory
+        # fills its entry while walking (top-down walk guarantees a file's
+        # whole directory chain up to the root is already loaded).
+        specs: dict[str, GitIgnoreSpec | None] = {}
 
-        # Find all matching files
-        files = []
-        for pattern in patterns:
-            if pattern.startswith("*."):
-                suffix = pattern[1:]
-                for f in path.rglob(f"*{suffix}"):
-                    rel_path = f.relative_to(path).as_posix()
-                    # Filter out gitignored files
-                    if spec and spec.match_file(rel_path):
-                        self.logger.debug(f"Skipping gitignored file: {rel_path}")
-                        continue
-                    files.append(f)
+        # Directories above the root (deepest first) paired with the root's
+        # path relative to them: prepending this prefix turns a root-relative
+        # path into a path relative to that ancestor's .gitignore rules.
+        ancestors: list[tuple[str, str]] = []
+        prefix = root.name
+        parent = root.parent
+        while parent != parent.parent:
+            ancestors.append((str(parent), prefix))
+            prefix = f"{parent.name}/{prefix}"
+            parent = parent.parent
+        for ancestor, _ in ancestors:
+            specs[ancestor] = self._load_gitignore_spec(Path(ancestor))
 
-        # Remove duplicates and filter to only existing files
-        return list(set(f for f in files if f.is_file()))
+        def _is_ignored(rel: str, parent_dir: Path, is_dir: bool) -> bool:
+            """Evaluate .gitignore rules for one path, deepest level first.
+
+            The closest .gitignore (the path's own directory, then upward
+            through the chain to the root, then the ancestors above it) that
+            has a matching rule decides; when no rule matches anywhere the
+            path is kept.
+
+            Args:
+                rel: Path relative to the root (POSIX, no trailing slash)
+                parent_dir: Absolute path of the directory containing rel
+                is_dir: Whether rel names a directory
+
+            Returns:
+                True when a matching rule says "ignore".
+            """
+            marker = "/" if is_dir else ""
+            rel_to_dir = f"{rel.rsplit('/', 1)[-1]}{marker}"
+            current = parent_dir
+            while True:
+                spec = specs.get(str(current))
+                if spec is not None:
+                    decision = spec.check_file(rel_to_dir).include
+                    if decision is not None:
+                        return decision
+                if current == root:
+                    break
+                rel_to_dir = f"{current.name}/{rel_to_dir}"
+                current = current.parent
+            for ancestor, ancestor_prefix in ancestors:
+                spec = specs.get(ancestor)
+                if spec is not None:
+                    decision = spec.check_file(f"{ancestor_prefix}/{rel}{marker}").include
+                    if decision is not None:
+                        return decision
+            return False
+
+        def _on_walk_error(error: OSError) -> None:
+            self.logger.debug(f"Error while scanning {error.filename}: {error}")
+
+        files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+            directory = Path(dirpath)
+            specs[str(directory)] = self._load_gitignore_spec(directory)
+
+            rel_dir = directory.relative_to(root)
+            rel_parts = () if rel_dir == Path(".") else rel_dir.parts
+
+            # Prune directories in place (top-down walk) so the walker never
+            # descends into excluded or ignored trees.
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name not in EXCLUDED_DIR_NAMES
+                and not name.startswith(".")
+                and not _is_ignored("/".join((*rel_parts, name)), directory, is_dir=True)
+            ]
+
+            for name in filenames:
+                if name.startswith("."):
+                    # Hidden files are never indexed (.env, swap files, ...).
+                    continue
+                rel = "/".join((*rel_parts, name))
+                if include_spec.check_file(rel).include is not True:
+                    continue
+                if _is_ignored(rel, directory, is_dir=False):
+                    continue
+                candidate = directory / name
+                if candidate.is_file():
+                    files.append(candidate)
+
+        return sorted(files)
+
+    def _load_gitignore_spec(self, directory: Path) -> GitIgnoreSpec | None:
+        """Load one directory's .gitignore as a compiled gitwildmatch spec.
+
+        Args:
+            directory: Directory that may contain a .gitignore file
+
+        Returns:
+            The compiled spec, or None when the file is missing, has no
+            effective rules or cannot be read (.gitignore is optional and
+            absent git must never break indexing).
+        """
+        try:
+            with open(directory / ".gitignore", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            self.logger.warning(f"Failed to read {directory / '.gitignore'}: {e}")
+            return None
+
+        # Strip comments and blank lines so they cannot take part in the
+        # last-matching-rule-wins decision. Line endings are removed only;
+        # trailing whitespace stays because an escaped trailing space is
+        # meaningful in gitignore patterns.
+        rules = []
+        for line in lines:
+            rule = line.rstrip("\r\n")
+            if not rule or rule.startswith("#"):
+                continue
+            rules.append(rule)
+        if not rules:
+            return None
+
+        self.logger.debug(f"Loaded .gitignore for {directory} ({len(rules)} rules)")
+        return GitIgnoreSpec.from_lines(rules)
 
     def _index_file(self, file_path: Path, collection: str) -> dict[str, Any]:
         """Index a single file."""

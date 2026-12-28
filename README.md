@@ -1,6 +1,6 @@
 # qmcp - QDrant MCP Server for OpenCode
 
-[![Version](https://img.shields.io/badge/version-0.3.6-blue.svg)](https://github.com/BigKAA/qmcp)
+[![Version](https://img.shields.io/badge/version-0.3.7-blue.svg)](https://github.com/BigKAA/qmcp)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
 [![MCP](https://img.shields.io/badge/MCP-Server-blue.svg)](https://modelcontextprotocol.io/)
@@ -17,7 +17,7 @@
 - **Compact Search Responses**: Search returns pointer fields only (`file_path`, `line_start`, `line_end`, `type`, `name`) - enough for a targeted read, without bloating the context
 - **Live Updates**: File watcher for automatic reindexing
 - **Incremental Indexing**: Only index changed files
-- **Gitignore Support**: Respects `.gitignore` - excludes `node_modules`, `__pycache__`, `.venv`, build artifacts, etc.
+- **Gitignore Support**: Respects root, nested and ancestor `.gitignore` files with git semantics (last matching rule wins, `!` negation works, an excluded directory is skipped entirely) and always excludes `node_modules`, `venv`/`.venv`, `vendor`, `build`/`dist`, `__pycache__`, cache and IDE directories, hidden directories, and hidden files like `.env`
 - **Cleanup**: Remove stale vectors for deleted/changed files
 - **Diagnostics**: Introspection tools to understand what's indexed
 - **OpenCode Skill**: Natural language interface for Qdrant management
@@ -331,6 +331,26 @@ systemctl --user enable --now qmcp
 | `qdrant_search` | Semantic search in code/docs |
 | `qdrant_index_directory` | Index a directory |
 | `qdrant_reindex` | Reindex (full or incremental) |
+
+#### Indexing patterns
+
+`qdrant_index_directory` accepts a `patterns` list (default: `*.py`, `*.go`,
+`*.js`, `*.ts`, `*.java`, `*.cs`, `*.md`). Patterns are matched gitignore-style
+against the root-relative POSIX path:
+
+| Pattern | Matches |
+|---------|---------|
+| `*.py` | Files with this extension at any depth |
+| `AGENTS.md` | Exact file name at any depth |
+| `*` | Every file |
+| `etc/*.conf`, `src/**/*.py` | Path relative to the indexed root |
+
+Empty patterns are ignored. Regardless of patterns, the indexer never enters
+`node_modules/`, `venv/`, `.venv/`, `vendor/`, `build/`, `dist/`,
+`__pycache__/`, cache and IDE directories, or any hidden directory, and never
+returns hidden files (`.env` and friends). Files ignored by `.gitignore` are
+excluded too - root, nested and ancestor `.gitignore` files all apply, `!`
+negation works, and a directory excluded by `.gitignore` is skipped entirely.
 
 > 💡 **Tip**: Use `qdrant_search` with filters for precise results:
 > - `chunk_type` — filter by code type (function_def, class_def, `section`, document)

@@ -72,7 +72,7 @@ Wrapper around `qdrant-client` providing:
 ### 3. Indexer (`indexer.py`)
 
 Responsible for parsing and indexing code files:
-- File discovery (glob patterns)
+- File discovery: a single top-down walk that honors `.gitignore` (root, nested and ancestor files, `!` negation, an excluded directory is pruned entirely) and hard-excludes dependency/build/cache/IDE directories and hidden files
 - Multi-language parsing (AST + tree-sitter)
 - Incremental indexing (hash-based change detection)
 - Batch processing

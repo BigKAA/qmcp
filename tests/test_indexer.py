@@ -222,7 +222,7 @@ class TestSingleFileIndexing:
 
 
 class TestGitignore:
-    """Tests for .gitignore support."""
+    """Tests for file discovery: .gitignore rules, hard exclusions, patterns."""
 
     @pytest.fixture
     def temp_repo(self):
@@ -264,16 +264,233 @@ class TestGitignore:
         assert "output.py" not in file_names
 
     def test_find_files_without_gitignore(self, temp_repo, mock_client):
-        """Test that _find_files works without .gitignore."""
+        """Without .gitignore the hard exclusions still apply.
+
+        node_modules and build are never entered by the indexer itself -
+        they must stay out of the result even when no .gitignore excludes
+        them.
+        """
         (temp_repo / ".gitignore").unlink()
 
         indexer = Indexer(mock_client)
         files = indexer._find_files(temp_repo, ["*.py"])
         file_names = [f.name for f in files]
 
-        # Should find all .py files including in node_modules and build
+        # Should find config.py, main.py, test_main.py only:
+        # node_modules/dep.py and build/output.py are hard-excluded.
         assert "config.py" in file_names
         assert "main.py" in file_names
         assert "test_main.py" in file_names
-        assert "dep.py" in file_names
-        assert "output.py" in file_names
+        assert "dep.py" not in file_names
+        assert "output.py" not in file_names
+
+    def test_find_files_nested_gitignore(self, mock_client, tmp_path):
+        """A .gitignore in a subdirectory applies relative to its directory."""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / ".gitignore").write_text("generated/\n_private.py\n")
+        (tmp_path / "src" / "main.py").write_text("# main")
+        (tmp_path / "src" / "_private.py").write_text("# private")
+        (tmp_path / "src" / "generated").mkdir()
+        (tmp_path / "src" / "generated" / "g.py").write_text("# g")
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_main.py").write_text("# test")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*.py"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["src/main.py", "tests/test_main.py"]
+
+    def test_find_files_ancestor_gitignore(self, mock_client, tmp_path):
+        """A .gitignore above the indexed root applies and never raises."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (tmp_path / ".gitignore").write_text("skipme/\n*.log\n")
+        (repo / "main.py").write_text("# main")
+        (repo / "notes.log").write_text("log")
+        (repo / "skipme").mkdir()
+        (repo / "skipme" / "x.py").write_text("# x")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(repo, ["*.py", "*.log"])
+        rels = [f.relative_to(repo).as_posix() for f in files]
+
+        assert rels == ["main.py"]
+
+    def test_find_files_negation(self, mock_client, tmp_path):
+        """A '!' rule re-includes files matched by earlier rules."""
+        (tmp_path / ".gitignore").write_text("*.log\n!important.log\n")
+        (tmp_path / "a.log").write_text("a")
+        (tmp_path / "important.log").write_text("important")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["important.log"]
+
+    def test_find_files_deeper_gitignore_overrides_parent(self, mock_client, tmp_path):
+        """A deeper .gitignore wins over the shallower one."""
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (tmp_path / ".gitignore").write_text("*.log\n")
+        (sub / ".gitignore").write_text("!debug.log\n")
+        (tmp_path / "a.log").write_text("a")
+        (sub / "debug.log").write_text("debug")
+        (sub / "other.log").write_text("other")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["sub/debug.log"]
+
+    def test_find_files_excluded_dir_cannot_be_reincluded(self, mock_client, tmp_path):
+        """A directory rule prunes the tree: negation cannot reach inside."""
+        (tmp_path / ".gitignore").write_text("vendor/\n!vendor/keep.py\n")
+        vendor = tmp_path / "vendor"
+        vendor.mkdir()
+        (vendor / "keep.py").write_text("keep")
+        (vendor / "drop.py").write_text("drop")
+        (tmp_path / "main.py").write_text("# main")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["main.py"]
+
+    def test_find_files_hard_exclusions_without_gitignore(self, mock_client, tmp_path):
+        """Excluded directories are pruned even with no .gitignore at all."""
+        for name in ("node_modules", "venv", "vendor", "build", "dist", "__pycache__"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "f.py").write_text("# f")
+        for name in (".venv", ".git", ".idea", ".hidden"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "f.py").write_text("# f")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*.py"])
+
+        assert files == []
+
+    def test_find_files_hidden_files_skipped(self, mock_client, tmp_path):
+        """Hidden files never reach the index, even when a pattern matches."""
+        (tmp_path / ".env").write_text("SECRET=1")
+        (tmp_path / ".secret.py").write_text("# s")
+        (tmp_path / "main.py").write_text("# main")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / ".hidden.md").write_text("# h")
+        (sub / "visible.md").write_text("# v")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["main.py", "sub/visible.md"]
+
+    def test_find_files_hidden_root_not_pruned(self, mock_client, tmp_path):
+        """The indexed root itself is never pruned, even when hidden."""
+        root = tmp_path / ".myrepo"
+        root.mkdir()
+        (root / "main.py").write_text("# main")
+        (root / "src").mkdir()
+        (root / "src" / "a.py").write_text("# a")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(root, ["*.py"])
+        rels = [f.relative_to(root).as_posix() for f in files]
+
+        assert rels == ["main.py", "src/a.py"]
+
+    def test_find_files_exact_name_pattern(self, mock_client, tmp_path):
+        """An exact name without '/' or '*' matches at any depth."""
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (tmp_path / "AGENTS.md").write_text("root")
+        (docs / "AGENTS.md").write_text("nested")
+        (tmp_path / "README.md").write_text("readme")
+        (tmp_path / "main.py").write_text("# main")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["AGENTS.md"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["AGENTS.md", "docs/AGENTS.md"]
+
+    def test_find_files_star_pattern(self, mock_client, tmp_path):
+        """'*' matches every non-hidden file."""
+        (tmp_path / "a.py").write_text("a")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "b.go").write_text("b")
+        (tmp_path / "c.md").write_text("c")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["a.py", "c.md", "sub/b.go"]
+
+    def test_find_files_slash_pattern(self, mock_client, tmp_path):
+        """Patterns with '/' match the root-relative POSIX path."""
+        (tmp_path / "etc").mkdir()
+        (tmp_path / "etc" / "a.conf").write_text("a")
+        (tmp_path / "etc" / "sub").mkdir()
+        (tmp_path / "etc" / "sub" / "b.conf").write_text("b")
+        (tmp_path / "x.conf").write_text("x")
+        other_etc = tmp_path / "other" / "etc"
+        other_etc.mkdir(parents=True)
+        (other_etc / "c.conf").write_text("c")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["etc/*.conf"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["etc/a.conf"]
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "a.py").write_text("a")
+        (tmp_path / "src" / "deep").mkdir()
+        (tmp_path / "src" / "deep" / "b.py").write_text("b")
+        (tmp_path / "lib").mkdir()
+        (tmp_path / "lib" / "c.py").write_text("c")
+
+        files = indexer._find_files(tmp_path, ["src/**/*.py"])
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+
+        assert rels == ["src/a.py", "src/deep/b.py"]
+
+    def test_find_files_empty_patterns_ignored(self, mock_client, tmp_path):
+        """Empty pattern strings are dropped."""
+        (tmp_path / "main.py").write_text("# main")
+
+        indexer = Indexer(mock_client)
+
+        # Only empty patterns - nothing to include.
+        assert indexer._find_files(tmp_path, ["", "  "]) == []
+
+        # Empty patterns among real ones are ignored.
+        files = indexer._find_files(tmp_path, ["", "*.py"])
+        assert [f.name for f in files] == ["main.py"]
+
+    def test_find_files_sorted_and_deduplicated(self, mock_client, tmp_path):
+        """Overlapping patterns yield each file once; the result is sorted.
+
+        Only regular files are returned: a broken symlink is not one.
+        """
+        (tmp_path / "z.py").write_text("z")
+        (tmp_path / "a.py").write_text("a")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "m.py").write_text("m")
+        (tmp_path / "broken.py").symlink_to(tmp_path / "nonexistent.py")
+
+        indexer = Indexer(mock_client)
+        files = indexer._find_files(tmp_path, ["*.py", "a.py", "z.py", "sub/m.py"])
+
+        rels = [f.relative_to(tmp_path).as_posix() for f in files]
+        assert rels == sorted(rels)
+        assert len(rels) == len(set(rels))
+        assert rels == ["a.py", "sub/m.py", "z.py"]

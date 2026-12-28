@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-28
+
+### Fixed
+- File discovery (`Indexer._find_files`) now honors nested `.gitignore` files in every visited subdirectory and `.gitignore` files in directories above the indexed root, each applied relative to its own directory with git semantics: the last matching rule wins inside one file, deeper files override shallower ones, `!` negation works, and a directory excluded by a rule is pruned entirely so nothing inside can be re-included. Previously nested rules were missed (indexing a project root with `*.py` pulled in 151 `.venv` files ignored by a nested `.gitignore`) and an ancestor `.gitignore` crashed indexing with a `ValueError`
+- File discovery is now a single top-down `os.walk` with in-place directory pruning instead of one `rglob` scan per pattern; results are sorted, deduplicated and limited to regular files
+- Hard exclusions are enforced even without any `.gitignore`: `node_modules`, `venv`, `.venv`, `vendor`, `build`, `dist`, `__pycache__`, `.git`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.idea`, `.vscode`, every hidden directory and every hidden file - a `.env` with secrets can no longer reach the index. The old behavior that indexed `node_modules` and `build` when no `.gitignore` excluded them was wrong; its test was corrected
+- Include patterns now support the documented forms: exact file names (`AGENTS.md`), `*` and root-relative path patterns (`etc/*.conf`, `src/**/*.py`) in addition to `*.ext`; empty patterns are ignored
+
 ## [0.3.6] - 2026-11-27
 
 ### Added
